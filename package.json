@@ -1,0 +1,9 @@
+{
+  "name": "ember",
+  "private": true,
+  "description": "Offline survival console (static PWA)",
+  "scripts": {
+    "test": "node --test \"tests/*.test.js\"",
+    "build": "node tests/check-syntax.mjs"
+  }
+}
