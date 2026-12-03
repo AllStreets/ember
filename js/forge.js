@@ -6,6 +6,80 @@
 // _forge_backups/ on disk, so a broken edit is always recoverable without any
 // tools, internet, or coding. Chromium browsers (Chrome/Edge/Brave) only.
 // ═══════════════════════════════════════════════════════════════════════════
+// The validation gate and the save-selection rule live outside render() so
+// they can be tested on their own (tests/forge.test.js).
+const ForgeChecks = (() => {
+  function checkSyntax(path, text) {
+    try {
+      if (path.endsWith('.js')) new Function(text);           // throws on syntax error
+      else if (path.endsWith('.json') || path.endsWith('.webmanifest')) JSON.parse(text);
+      return { ok: true };
+    } catch (e) { return { ok: false, msg: e.message }; }
+  }
+
+  // Runtime smoke-test: actually load a proposed MODULE file into a detached,
+  // invisible node and run its render() — this catches errors that a syntax
+  // check cannot (e.g. querySelector on null), BEFORE anything touches disk.
+  function smokeTest(path, text) {
+    // only self-registering module files are safe to execute here
+    if (path === 'js/app.js' || path === 'js/store.js' || path === 'js/llm.js') return { ok: true, skipped: true };
+    if (!/EMBER_MODULES/.test(text)) return { ok: true, skipped: true };
+    const saved = window.EMBER_MODULES;
+    try {
+      const probe = saved.slice();
+      window.EMBER_MODULES = probe;
+      const before = probe.length;
+      (0, eval)(text);                                        // registers the candidate module(s)
+      const added = probe.slice(before);
+      if (!added.length) return { ok: true };                 // nothing registered — treat as syntax-only
+      const holder = document.createElement('div');           // detached: never added to the page
+      for (const m of added) { if (m && typeof m.render === 'function') m.render(holder); }
+      return { ok: true };
+    } catch (e) {
+      return { ok: false, msg: (e && e.message) || String(e) };
+    } finally {
+      window.EMBER_MODULES = saved;                           // always restore the real registry
+    }
+  }
+
+  // Guard the app shell: index.html must keep its structure and never DROP a
+  // script it already loads (the agent once blanked the whole app by rewriting it).
+  function checkHtml(text, base) {
+    for (const id of ['id="app"', 'id="view"', 'id="nav"']) {
+      if (!text.includes(id)) return { ok: false, msg: 'the app shell element ' + id + ' is missing — this would blank the whole app.' };
+    }
+    if (!/js\/app\.js/.test(text)) return { ok: false, msg: 'js/app.js (the shell that boots EMBER) is no longer loaded — this would blank the whole app.' };
+    if (base) {
+      const srcs = (t) => Array.from(t.matchAll(/<script[^>]*src="([^"]+)"/g)).map(m => m[1]);
+      const after = new Set(srcs(text));
+      const dropped = srcs(base).filter(s => !after.has(s));
+      if (dropped.length) return { ok: false, msg: 'these scripts were removed: ' + dropped.join(', ') + '. index.html edits may only ADD scripts, never drop them.' };
+    }
+    return { ok: true };
+  }
+
+  // Full gate: syntax → html-shell → live render. Returns {ok, stage, msg, skipped}.
+  function validate(path, text, base) {
+    const syn = checkSyntax(path, text);
+    if (!syn.ok) return { ok: false, stage: 'syntax', msg: syn.msg };
+    if (/\.html$/.test(path)) { const h = checkHtml(text, base); if (!h.ok) return { ok: false, stage: 'html', msg: h.msg }; }
+    const sm = smokeTest(path, text);
+    if (!sm.ok) return { ok: false, stage: 'render', msg: sm.msg };
+    return { ok: true, skipped: sm.skipped };
+  }
+
+  // A file may be ticked for save only if every check passed and every step applied.
+  function canSave(r) { return !!(r && r.status === 'done' && r.text && (!r.v || r.v.ok) && !r.stepFails); }
+
+  // The "save this file" checkbox: a file that failed a check is disabled and never ticked.
+  function pickBox(r, i) {
+    const ok = !!(r.v && r.v.ok && !r.stepFails);
+    return `<input type="checkbox" data-apply="${i}" ${r.include && ok ? 'checked' : ''} ${ok ? '' : 'disabled'} aria-describedby="fg-st-${i}">`;
+  }
+
+  return { checkSyntax, smokeTest, checkHtml, validate, canSave, pickBox };
+})();
+
 (window.EMBER_MODULES = window.EMBER_MODULES || []).push({
   id: 'forge', label: 'Forge', desc: 'Let EMBER rewrite its own code from a prompt',
   icon: '<svg viewBox="0 0 24 24"><path d="M14 7l6 6M4 20l4-1 9.5-9.5a2.1 2.1 0 0 0-3-3L5 16l-1 4z"/><path d="M13.5 6.5l4 4"/></svg>',
@@ -620,7 +694,7 @@ Module & helper conventions:
     }
     async function agentApplyAll() {
       // save only the ticked files, and only ones that passed every check
-      const good = ((agent && agent.results) || []).filter(r => r.include && r.status === 'done' && r.text && (!r.v || r.v.ok) && !r.stepFails);
+      const good = ((agent && agent.results) || []).filter(r => r.include && ForgeChecks.canSave(r));
       if (!good.length) return;                      // the Save button is disabled in this case
       const stamp = new Date().toISOString().replace(/[:.]/g, '-');
       const edited = [], created = [], unbacked = [];
@@ -741,64 +815,7 @@ Module & helper conventions:
       return models.slice().sort((a, b) => score(b) - score(a))[0] || fallback || '';
     }
 
-    function checkSyntax(path, text) {
-      try {
-        if (path.endsWith('.js')) new Function(text);           // throws on syntax error
-        else if (path.endsWith('.json') || path.endsWith('.webmanifest')) JSON.parse(text);
-        return { ok: true };
-      } catch (e) { return { ok: false, msg: e.message }; }
-    }
-
-    // Runtime smoke-test: actually load a proposed MODULE file into a detached,
-    // invisible node and run its render() — this catches errors that a syntax
-    // check cannot (e.g. querySelector on null), BEFORE anything touches disk.
-    function smokeTest(path, text) {
-      // only self-registering module files are safe to execute here
-      if (path === 'js/app.js' || path === 'js/store.js' || path === 'js/llm.js') return { ok: true, skipped: true };
-      if (!/EMBER_MODULES/.test(text)) return { ok: true, skipped: true };
-      const saved = window.EMBER_MODULES;
-      try {
-        const probe = saved.slice();
-        window.EMBER_MODULES = probe;
-        const before = probe.length;
-        (0, eval)(text);                                        // registers the candidate module(s)
-        const added = probe.slice(before);
-        if (!added.length) return { ok: true };                 // nothing registered — treat as syntax-only
-        const holder = document.createElement('div');           // detached: never added to the page
-        for (const m of added) { if (m && typeof m.render === 'function') m.render(holder); }
-        return { ok: true };
-      } catch (e) {
-        return { ok: false, msg: (e && e.message) || String(e) };
-      } finally {
-        window.EMBER_MODULES = saved;                           // always restore the real registry
-      }
-    }
-
-    // Guard the app shell: index.html must keep its structure and never DROP a
-    // script it already loads (the agent once blanked the whole app by rewriting it).
-    function checkHtml(text, base) {
-      for (const id of ['id="app"', 'id="view"', 'id="nav"']) {
-        if (!text.includes(id)) return { ok: false, msg: 'the app shell element ' + id + ' is missing — this would blank the whole app.' };
-      }
-      if (!/js\/app\.js/.test(text)) return { ok: false, msg: 'js/app.js (the shell that boots EMBER) is no longer loaded — this would blank the whole app.' };
-      if (base) {
-        const srcs = (t) => Array.from(t.matchAll(/<script[^>]*src="([^"]+)"/g)).map(m => m[1]);
-        const after = new Set(srcs(text));
-        const dropped = srcs(base).filter(s => !after.has(s));
-        if (dropped.length) return { ok: false, msg: 'these scripts were removed: ' + dropped.join(', ') + '. index.html edits may only ADD scripts, never drop them.' };
-      }
-      return { ok: true };
-    }
-
-    // Full gate: syntax → html-shell → live render. Returns {ok, stage, msg, skipped}.
-    function validate(path, text, base) {
-      const syn = checkSyntax(path, text);
-      if (!syn.ok) return { ok: false, stage: 'syntax', msg: syn.msg };
-      if (/\.html$/.test(path)) { const h = checkHtml(text, base); if (!h.ok) return { ok: false, stage: 'html', msg: h.msg }; }
-      const sm = smokeTest(path, text);
-      if (!sm.ok) return { ok: false, stage: 'render', msg: sm.msg };
-      return { ok: true, skipped: sm.skipped };
-    }
+    const { checkSyntax, validate } = ForgeChecks;
 
     async function apply() {
       if (!proposal || !cur) return;
@@ -1034,7 +1051,7 @@ Module & helper conventions:
       const nSteps = (r.steps && r.steps.length) || 0;
       return `<article class="fg-rev ${r.include ? 'sel' : ''} ${ok ? '' : 'bad'}">
         <header class="fg-rev-head">
-          <label class="fg-pick"><input type="checkbox" data-apply="${i}" ${r.include ? 'checked' : ''} ${ok ? '' : 'disabled'} aria-describedby="fg-st-${i}">
+          <label class="fg-pick">${ForgeChecks.pickBox(r, i)}
             <span class="fg-path mono">${EMBER.esc(r.path)}</span></label>
           <span class="fg-badge">${r.action === 'create' ? 'new file' : 'edited'}${nSteps > 1 ? ' · ' + nSteps + ' steps' : ''}</span>
           <span class="fg-stat mono" aria-label="${d.add} lines added, ${d.del} removed"><span class="add">+${d.add}</span> <span class="del">&minus;${d.del}</span></span>
