@@ -1,15 +1,30 @@
 'use strict';
+// Pure map maths, kept outside the view so tests can load it.
+const NavMath = (() => {
+  const R = 6371000; // earth radius m
+  const rad = d => d * Math.PI / 180;
+  const haversine = (a, b) => {
+    const dLat = rad(b.lat - a.lat), dLng = rad(b.lng - a.lng);
+    const h = Math.sin(dLat / 2) ** 2 + Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(dLng / 2) ** 2;
+    return 2 * R * Math.asin(Math.min(1, Math.sqrt(h)));
+  };
+  // Two-point calibration: cal = [{nx, ny, lat, lng}, {…}], n = {nx, ny} (0..1 of the image).
+  const toLatLng = (cal, n) => {
+    if (!cal || cal.length < 2) return null;
+    const [a, b] = cal;
+    const lng = a.lng + (n.nx - a.nx) * (b.lng - a.lng) / ((b.nx - a.nx) || 1e-9);
+    const lat = a.lat + (n.ny - a.ny) * (b.lat - a.lat) / ((b.ny - a.ny) || 1e-9);
+    return { lat, lng };
+  };
+  return { R, haversine, toLatLng };
+})();
 (window.EMBER_MODULES = window.EMBER_MODULES || []).push({
   id: 'navigate', label: 'Navigate', desc: 'Distance, bearing, walking time & offline waypoints',
   icon: '<svg viewBox="0 0 24 24"><path d="M12 21s7-6.5 7-12a7 7 0 0 0-14 0c0 5.5 7 12 7 12z"/><circle cx="12" cy="9" r="2.5"/></svg>',
   render(view) {
     const R = 6371000; // earth radius m
     const rad = d => d * Math.PI / 180, deg = r => r * 180 / Math.PI;
-    const haversine = (a, b) => {
-      const dLat = rad(b.lat - a.lat), dLng = rad(b.lng - a.lng);
-      const h = Math.sin(dLat / 2) ** 2 + Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(dLng / 2) ** 2;
-      return 2 * R * Math.asin(Math.min(1, Math.sqrt(h)));
-    };
+    const haversine = NavMath.haversine;
     const bearing = (a, b) => {
       const y = Math.sin(rad(b.lng - a.lng)) * Math.cos(rad(b.lat));
       const x = Math.cos(rad(a.lat)) * Math.sin(rad(b.lat)) - Math.sin(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.cos(rad(b.lng - a.lng));
@@ -194,13 +209,7 @@
       const hint = body.querySelector('#mp-hint'), out = body.querySelector('#mp-out');
       const save = () => { try { Store.set('nav.map', st); window.EMBER.updStore(); } catch (e) {} };
 
-      function toLL(n) {
-        if (st.cal.length < 2) return null;
-        const [a, b] = st.cal;
-        const lng = a.lng + (n.nx - a.nx) * (b.lng - a.lng) / ((b.nx - a.nx) || 1e-9);
-        const lat = a.lat + (n.ny - a.ny) * (b.lat - a.lat) / ((b.ny - a.ny) || 1e-9);
-        return { lat, lng };
-      }
+      const toLL = n => NavMath.toLatLng(st.cal, n);
       function paint() {
         ctx.clearRect(0, 0, cv.width, cv.height);
         if (imgObj) ctx.drawImage(imgObj, 0, 0, cv.width, cv.height);
