@@ -15,7 +15,15 @@ const NavMath = (() => {
   };
   // Naismith: flat time at speed (km/h) times a terrain factor, plus 1 h per 600 m of ascent.
   const walkHours = (meters, kmh, terrain, ascentM) => (meters / 1000) / kmh * terrain + ascentM / 600;
-  return { haversine, bearing, walkHours };
+  // Two-point calibration: cal = [{nx, ny, lat, lng}, {…}], n = {nx, ny} (0..1 of the image).
+  const toLatLng = (cal, n) => {
+    if (!cal || cal.length < 2) return null;
+    const [a, b] = cal;
+    const lng = a.lng + (n.nx - a.nx) * (b.lng - a.lng) / ((b.nx - a.nx) || 1e-9);
+    const lat = a.lat + (n.ny - a.ny) * (b.lat - a.lat) / ((b.ny - a.ny) || 1e-9);
+    return { lat, lng };
+  };
+  return { R, haversine, bearing, walkHours, toLatLng };
 })();
 
 (window.EMBER_MODULES = window.EMBER_MODULES || []).push({
@@ -200,13 +208,7 @@ const NavMath = (() => {
       const hint = body.querySelector('#mp-hint'), out = body.querySelector('#mp-out');
       const save = () => { try { Store.set('nav.map', st); window.EMBER.updStore(); } catch (e) {} };
 
-      function toLL(n) {
-        if (st.cal.length < 2) return null;
-        const [a, b] = st.cal;
-        const lng = a.lng + (n.nx - a.nx) * (b.lng - a.lng) / ((b.nx - a.nx) || 1e-9);
-        const lat = a.lat + (n.ny - a.ny) * (b.lat - a.lat) / ((b.ny - a.ny) || 1e-9);
-        return { lat, lng };
-      }
+      const toLL = n => NavMath.toLatLng(st.cal, n);
       function paint() {
         ctx.clearRect(0, 0, cv.width, cv.height);
         if (imgObj) ctx.drawImage(imgObj, 0, 0, cv.width, cv.height);
