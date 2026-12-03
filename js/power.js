@@ -1,4 +1,16 @@
 'use strict';
+// Pure budgeting maths: daily use and solar harvest in Wh, the net between them,
+// battery-only runtime in hours, and whether the panel sustains the draw.
+function powerBudget({ load, hours, batt, panel, sun, eff }) {
+  const useWh = load * hours;               // daily consumption
+  const genWh = panel * sun * eff;          // daily solar harvest
+  const net = genWh - useWh;
+  const battHrs = batt / load;              // runtime on full battery, no sun
+  const sustainable = net >= 0;
+  const daysLeft = sustainable ? Infinity : batt / -net;
+  return { useWh, genWh, net, battHrs, sustainable, daysLeft };
+}
+
 (window.EMBER_MODULES = window.EMBER_MODULES || []).push({
   id: 'power', label: 'Power', desc: 'Solar & battery budget — keep the laptop alive',
   icon: '<svg viewBox="0 0 24 24"><path d="M12 2v8M12 2L8 8h8z"/><rect x="6" y="10" width="12" height="12" rx="2"/><path d="M12 14v4"/></svg>',
@@ -37,11 +49,7 @@
       const sun = EMBER.num(view.querySelector('#p-sun').value, 4);
       const eff = Math.min(1, Math.max(0.3, EMBER.num(view.querySelector('#p-eff').value, 0.8)));
       Store.set('power.cfg', { load, hours, batt, panel, sun, eff });
-      const useWh = load * hours;               // daily consumption
-      const genWh = panel * sun * eff;          // daily solar harvest
-      const net = genWh - useWh;
-      const battHrs = batt / load;              // runtime on full battery, no sun
-      const sustainable = net >= 0;
+      const { useWh, genWh, net, battHrs, sustainable } = powerBudget({ load, hours, batt, panel, sun, eff });
       const netCls = net >= 0 ? 'go' : 'danger';
       out.innerHTML = `
         <div class="card"><div class="eyebrow">Uses / day</div><div class="stat">${Math.round(useWh)}</div><div class="dim">Wh consumed</div></div>
