@@ -1,20 +1,28 @@
 'use strict';
+// Pure navigation maths, kept free of the DOM so tests can load it.
+const NavMath = (() => {
+  const R = 6371000; // earth radius m
+  const rad = d => d * Math.PI / 180, deg = r => r * 180 / Math.PI;
+  const haversine = (a, b) => {
+    const dLat = rad(b.lat - a.lat), dLng = rad(b.lng - a.lng);
+    const h = Math.sin(dLat / 2) ** 2 + Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(dLng / 2) ** 2;
+    return 2 * R * Math.asin(Math.min(1, Math.sqrt(h)));
+  };
+  const bearing = (a, b) => {
+    const y = Math.sin(rad(b.lng - a.lng)) * Math.cos(rad(b.lat));
+    const x = Math.cos(rad(a.lat)) * Math.sin(rad(b.lat)) - Math.sin(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.cos(rad(b.lng - a.lng));
+    return (deg(Math.atan2(y, x)) + 360) % 360;
+  };
+  // Naismith: flat time at speed (km/h) times a terrain factor, plus 1 h per 600 m of ascent.
+  const walkHours = (meters, kmh, terrain, ascentM) => (meters / 1000) / kmh * terrain + ascentM / 600;
+  return { haversine, bearing, walkHours };
+})();
+
 (window.EMBER_MODULES = window.EMBER_MODULES || []).push({
   id: 'navigate', label: 'Navigate', desc: 'Distance, bearing, walking time & offline waypoints',
   icon: '<svg viewBox="0 0 24 24"><path d="M12 21s7-6.5 7-12a7 7 0 0 0-14 0c0 5.5 7 12 7 12z"/><circle cx="12" cy="9" r="2.5"/></svg>',
   render(view) {
-    const R = 6371000; // earth radius m
-    const rad = d => d * Math.PI / 180, deg = r => r * 180 / Math.PI;
-    const haversine = (a, b) => {
-      const dLat = rad(b.lat - a.lat), dLng = rad(b.lng - a.lng);
-      const h = Math.sin(dLat / 2) ** 2 + Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(dLng / 2) ** 2;
-      return 2 * R * Math.asin(Math.min(1, Math.sqrt(h)));
-    };
-    const bearing = (a, b) => {
-      const y = Math.sin(rad(b.lng - a.lng)) * Math.cos(rad(b.lat));
-      const x = Math.cos(rad(a.lat)) * Math.sin(rad(b.lat)) - Math.sin(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.cos(rad(b.lng - a.lng));
-      return (deg(Math.atan2(y, x)) + 360) % 360;
-    };
+    const { haversine, bearing, walkHours } = NavMath;
     const CARD = ['N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE', 'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW'];
     const cardinal = d => CARD[Math.round(d / 22.5) % 16];
     const fmtDur = h => { if (!isFinite(h) || h <= 0) return '—'; const m = Math.round(h * 60); return m < 60 ? m + ' min' : Math.floor(m / 60) + ' h ' + (m % 60) + ' min'; };
@@ -71,9 +79,7 @@
         const spd = EMBER.num(body.querySelector('#spd').value, 4.5);
         const terr = EMBER.num(body.querySelector('#terr').value, 1);
         const asc = EMBER.num(body.querySelector('#asc').value, 0);
-        const flatH = (d / 1000) / spd * terr;
-        const ascH = asc / 600; // Naismith: +1h per 600m climb
-        const hrs = flatH + ascH;
+        const hrs = walkHours(d, spd, terr, asc);
         out.innerHTML = `
           <div class="card"><div class="eyebrow">Distance</div><div class="stat">${(d / 1000).toFixed(2)}</div><div class="dim">km · ${(d / 1609.344).toFixed(2)} mi · ${(d / 1852).toFixed(2)} nmi</div></div>
           <div class="card"><div class="eyebrow">Bearing</div><div class="stat">${Math.round(brg)}°</div><div class="dim">head ${cardinal(brg)} (true)</div></div>
