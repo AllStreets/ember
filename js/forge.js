@@ -6,6 +6,45 @@
 // _forge_backups/ on disk, so a broken edit is always recoverable without any
 // tools, internet, or coding. Chromium browsers (Chrome/Edge/Brave) only.
 // ═══════════════════════════════════════════════════════════════════════════
+
+// ── disk helpers (File System Access directory handles), kept outside the UI so
+// they can be tested with an in-memory fake directory. ──
+// Backup policy: the old file is written to _forge_backups/ BEFORE the new text.
+// If that backup fails, the file is NOT written unless confirmUnbacked(error)
+// resolves true (the UI asks the person, and the safe answer is "skip").
+// A file saved without a backup is reported as backed:false and Undo can't restore it.
+window.EMBER_FORGE_IO = {
+  backupName(stamp, path) { return stamp + '__' + path.replace(/\//g, '__'); },
+  async backup(dir, stamp, path, text) {
+    const bdir = await dir.getDirectoryHandle('_forge_backups', { create: true });
+    const bh = await bdir.getFileHandle(this.backupName(stamp, path), { create: true });
+    const w = await bh.createWritable(); await w.write(text); await w.close();
+  },
+  async write(dir, path, text) {
+    const parts = path.split('/'); let d = dir;
+    for (let i = 0; i < parts.length - 1; i++) d = await d.getDirectoryHandle(parts[i], { create: true });
+    const fh = await d.getFileHandle(parts[parts.length - 1], { create: true });
+    const w = await fh.createWritable(); await w.write(text); await w.close();
+  },
+  // → { saved:boolean, backed:boolean }
+  async saveEdit(dir, o) {
+    let backed = true;
+    try { await this.backup(dir, o.stamp, o.path, o.oldText); }
+    catch (e) {
+      const go = o.confirmUnbacked ? await o.confirmUnbacked(e) : false;
+      if (!go) return { saved: false, backed: false };
+      backed = false;
+    }
+    await this.write(dir, o.path, o.newText);
+    return { saved: true, backed };
+  },
+  async restore(dir, stamp, path) {
+    const bdir = await dir.getDirectoryHandle('_forge_backups');
+    const bh = await bdir.getFileHandle(this.backupName(stamp, path));
+    await this.write(dir, path, await (await bh.getFile()).text());
+  },
+};
+
 (window.EMBER_MODULES = window.EMBER_MODULES || []).push({
   id: 'forge', label: 'Forge', desc: 'Let EMBER rewrite its own code from a prompt',
   icon: '<svg viewBox="0 0 24 24"><path d="M14 7l6 6M4 20l4-1 9.5-9.5a2.1 2.1 0 0 0-3-3L5 16l-1 4z"/><path d="M13.5 6.5l4 4"/></svg>',
@@ -137,12 +176,7 @@ Module & helper conventions:
         list: all, confirm: 'Undo', cancel: 'Keep the change' });
       if (!yes) return;
       try {
-        const bdir = edited.length ? await dir.getDirectoryHandle('_forge_backups') : null;
-        for (const p of edited) {
-          const h = await bdir.getFileHandle(stamp + '__' + p.replace(/\//g, '__'));
-          const text = await (await h.getFile()).text();
-          const fh = await fileHandle(p, true); const w = await fh.createWritable(); await w.write(text); await w.close();
-        }
+        for (const p of edited) await window.EMBER_FORGE_IO.restore(dir, stamp, p);
         for (const p of created) { const [d, name] = await dirOf(p); await d.removeEntry(name); }
         lastApply = null;
         files = await listFiles();
@@ -624,24 +658,19 @@ Module & helper conventions:
       if (!good.length) return;                      // the Save button is disabled in this case
       const stamp = new Date().toISOString().replace(/[:.]/g, '-');
       const edited = [], created = [], unbacked = [];
-      let bdir = null;
+      const IO = window.EMBER_FORGE_IO;
       for (const r of good) {
         if (r.action === 'edit') {
-          try {
-            bdir = bdir || await dir.getDirectoryHandle('_forge_backups', { create: true });
-            const bh = await bdir.getFileHandle(stamp + '__' + r.path.replace(/\//g, '__'), { create: true });
-            const bw = await bh.createWritable(); await bw.write(r.base || ''); await bw.close();
-            edited.push(r.path);
-          } catch (e) {
-            const go = await ask({ tone: 'danger', title: `Couldn't back up ${r.path}`,
+          const res = await IO.saveEdit(dir, { stamp, path: r.path, oldText: r.base || '', newText: scrubFences(r.text),
+            confirmUnbacked: (e) => ask({ tone: 'danger', title: `Couldn't back up ${r.path}`,
               body: `<p>${EMBER.esc(e.message || String(e))}.</p><p>Without a backup, Undo can't restore this file.</p>`,
-              confirm: 'Save without a backup', cancel: 'Skip this file' });
-            if (!go) continue;
-            unbacked.push(r.path);
-          }
-        } else created.push(r.path);
-        const fh = await fileHandle(r.path, true);
-        const w = await fh.createWritable(); await w.write(scrubFences(r.text)); await w.close();
+              confirm: 'Save without a backup', cancel: 'Skip this file' }) });
+          if (!res.saved) continue;
+          (res.backed ? edited : unbacked).push(r.path);
+        } else {
+          await IO.write(dir, r.path, scrubFences(r.text));
+          created.push(r.path);
+        }
       }
       const written = [...edited, ...created, ...unbacked];
       if (!written.length) return;
@@ -811,20 +840,12 @@ Module & helper conventions:
         if (!go) return;
       }
       const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-      let backed = true;
-      try {
-        const bdir = await dir.getDirectoryHandle('_forge_backups', { create: true });
-        const bh = await bdir.getFileHandle(stamp + '__' + cur.replace(/\//g, '__'), { create: true });
-        const bw = await bh.createWritable(); await bw.write(curText); await bw.close();
-      } catch (e) {
-        const go = await ask({ tone: 'danger', title: `Couldn't back up ${cur}`,
+      const res = await window.EMBER_FORGE_IO.saveEdit(dir, { stamp, path: cur, oldText: curText, newText: scrubFences(proposal.text),
+        confirmUnbacked: (e) => ask({ tone: 'danger', title: `Couldn't back up ${cur}`,
           body: `<p>${EMBER.esc(e.message || String(e))}.</p><p>Without a backup, Undo can't restore this file.</p>`,
-          confirm: 'Save without a backup', cancel: 'Cancel' });
-        if (!go) return;
-        backed = false;
-      }
-      const fh = await fileHandle(cur, true);
-      const w = await fh.createWritable(); await w.write(scrubFences(proposal.text)); await w.close();
+          confirm: 'Save without a backup', cancel: 'Cancel' }) });
+      if (!res.saved) return;
+      const backed = res.backed;
       const hist = Store.get('forge.hist', []);
       hist.unshift({ t: new Date().toLocaleString([], { hour12: false }), path: cur, note: proposal.note || '' });
       Store.set('forge.hist', hist.slice(0, 40));
