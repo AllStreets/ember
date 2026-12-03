@@ -1,4 +1,11 @@
 'use strict';
+/* Pure Morse helpers (MORSE comes from data/ref.js). Words are separated by '/'. */
+function morseEncode(t) { return String(t).toUpperCase().split('').map(c => MORSE[c] != null ? MORSE[c] : '').join(' ').replace(/\s+/g, ' ').trim(); }
+function morseDecode(m) {
+  const rev = {}; for (const k in MORSE) if (k !== ' ') rev[MORSE[k]] = k;
+  return String(m).trim().split(/\s+/).map(s => s === '/' ? ' ' : (rev[s] || '')).join('');
+}
+
 (window.EMBER_MODULES = window.EMBER_MODULES || []).push({
   id: 'reference', label: 'Reference', desc: 'Morse & audio, phonetic, knots, radio frequencies',
   icon: '<svg viewBox="0 0 24 24"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/><path d="M9 7h7M9 11h5"/></svg>',
@@ -13,7 +20,7 @@
     const body = view.querySelector('#rf-body');
     view.querySelectorAll('.tab').forEach(b => b.onclick = () => { tab = b.dataset.t; view.querySelectorAll('.tab').forEach(x => x.classList.toggle('on', x === b)); draw(); });
 
-    function toMorse(t) { return t.toUpperCase().split('').map(c => MORSE[c] != null ? MORSE[c] : '').join(' ').replace(/\s+/g, ' ').trim(); }
+    const toMorse = morseEncode;
 
     async function playMorse(morse, unit = 70) {
       const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return;
