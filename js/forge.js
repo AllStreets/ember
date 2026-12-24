@@ -118,12 +118,10 @@ window.EMBER_FORGE_IO = {
   },
 };
 
-(window.EMBER_MODULES = window.EMBER_MODULES || []).push({
-  id: 'forge', label: 'Forge', desc: 'Let EMBER rewrite its own code from a prompt',
-  icon: '<svg viewBox="0 0 24 24"><path d="M14 7l6 6M4 20l4-1 9.5-9.5a2.1 2.1 0 0 0-3-3L5 16l-1 4z"/><path d="M13.5 6.5l4 4"/></svg>',
-  render(view) {
-    const supported = 'showDirectoryPicker' in window;
-    const ARCH = `EMBER is a static, dependency-free offline dashboard (vanilla JS, no build step, no frameworks, no external assets). Files:
+// ── the pipeline: plan → build → validate, with no screen code, so that
+// forge-selftest.mjs runs exactly what ships. Talks to the model through LLM. ──
+const ForgePipeline = (() => {
+  const ARCH = `EMBER is a static, dependency-free offline dashboard (vanilla JS, no build step, no frameworks, no external assets). Files:
 - index.html loads: data/*.js, js/store.js, js/llm.js, then module files (js/home.js, advisor.js, survival.js, fieldguide.js, navigate.js, tools.js, reference.js, log.js, power.js, forge.js), then js/app.js LAST.
 
 CONTENT vs CODE — this matters:
@@ -141,6 +139,257 @@ Module & helper conventions:
 - LLM (js/llm.js): talks to local Ollama; LLM.chat(messages,onToken).
 - Styling is in css/app.css using CSS variables (--amber, --panel, --t1/2/3, --f-mono). Reuse existing classes: card, eyebrow, btn/btn.primary, grid g2/g3/g4, kv, callout, tabs/tab, pill.
 - NO external libraries, CDNs, fonts, or network calls (except the local LLM). Keep everything self-contained and offline.`;
+
+  const CONTENT_RE = /\b(add|adds|more|extra|new|additional|section|sections|information|info|entry|entries|guide|guides|content|topic|topics|article|articles|note|notes|item|items|about)\b/i;
+
+  // shared system prompt for any single-file rewrite (single-file mode AND agent mode)
+  function buildSys(path) {
+    const dataHint = /^data\//.test(path)
+      ? `\n\nThis is a CONTENT/data file. To add information, APPEND new objects to the existing array, copying the exact shape of the entries already there (same fields). For data/kb.js use an existing category string for "cat" (e.g. "Weather") so it shows under that filter. Write real, specific, genuinely useful survival content — do NOT invent placeholders, headings without substance, or repeat existing text.`
+      : '';
+    return `You are FORGE, the code engine inside EMBER, an offline survival console. You rewrite one file at a time.\n${ARCH}\n\nRULES:\n- Output ONLY the COMPLETE, updated contents of the target file, inside a single fenced code block. No prose, no explanation, no partial snippets.\n- Preserve everything that works; make the smallest change that satisfies the request.\n- Never invent filler, duplicate existing content, or add empty/placeholder sections. Every addition must be real and useful.\n- Keep it dependency-free and offline. Match the existing code style.\n- Return the WHOLE file every time — never truncate or use "…". Balanced brackets, parens, and quotes.\n- If the request is unsafe or impossible, output the original file unchanged.${dataHint}`;
+  }
+
+  // Robustly pull file text out of a model response. Handles: a clean fenced
+  // block; a block whose CLOSING fence was truncated/missing (the bug that
+  // corrupted kb.js); an inner fenced block; or no fence at all. Never returns
+  // a string that still starts/ends with a ``` fence.
+  function extractCode(s) {
+    let t = (s || '').trim();
+    const open = t.match(/^```[a-zA-Z0-9]*[ \t]*\r?\n/);
+    if (open) {                                   // whole output is (or starts as) a fenced block
+      t = t.slice(open[0].length);
+      t = t.replace(/\r?\n?```[a-zA-Z0-9]*[ \t]*$/, '');   // drop trailing fence if present
+    } else {
+      const inner = t.match(/```[a-zA-Z0-9]*[ \t]*\r?\n([\s\S]*?)```/);
+      if (inner) t = inner[1];
+    }
+    // final guard: strip any stray leading/trailing fence lines left behind
+    t = t.replace(/^```[a-zA-Z0-9]*[ \t]*\r?\n/, '').replace(/\r?\n?```[a-zA-Z0-9]*[ \t]*$/, '');
+    return t.replace(/\s+$/, '');
+  }
+
+  // Core single-file rewrite used by the agent: returns the full new file text.
+  // Size the context window to the file: input tokens (~chars/3.3) for the current
+  // file + prompt, PLUS room for the model to re-emit the whole file, +headroom.
+  // Rounded to 2K, clamped to [8K, 32K]. Without this, big files silently truncate.
+  function ctxFor(chars) {
+    const tokens = Math.ceil((chars * 2) / 3.3) + 3000;
+    return Math.min(32768, Math.max(8192, Math.ceil(tokens / 2048) * 2048));
+  }
+  async function llmRewrite(path, baseText, instruction, model, onToken) {
+    const isNew = !baseText;
+    const user = { role: 'user', content:
+      `TARGET FILE: ${path}\n\n${isNew ? 'This is a NEW file to CREATE from scratch.' : 'CURRENT CONTENTS:\n```\n' + baseText + '\n```'}\n\nCHANGE REQUEST: ${instruction}\n\nReturn the full contents of ${path} as one fenced code block.` };
+    const num_ctx = ctxFor((baseText || '').length + instruction.length);
+    const raw = await LLM.chat([{ role: 'system', content: buildSys(path) }, user], onToken, { model, temperature: 0.2, num_ctx, num_predict: -1 });
+    return extractCode(raw);
+  }
+
+  // ── APPEND MODE ───────────────────────────────────────────────────────────
+  // Adding content to a big data file by regenerating the WHOLE file (46KB) is
+  // unreliable on any local model — it drops or truncates something. Instead the
+  // model writes ONLY the new array element(s) (~1KB) and Forge splices them into
+  // the array. Deterministic insertion = no more whole-file corruption.
+  function sampleEntry(text, marker) {
+    let i = text.indexOf(marker); if (i < 0) return '{ … }';
+    const b = text.indexOf('{', i); if (b < 0) return '{ … }';
+    return text.slice(b, b + 700);
+  }
+  function appendConfig(path, req, baseText) {
+    const r = (req || '').toLowerCase();
+    const ex = (m) => sampleEntry(baseText, m);
+    if (path === 'data/kb.js') return { varName: 'KB', label: 'survival guide entries', example: ex('{ id:'), cats: (baseText.match(/KB_CATS\s*=\s*\[([^\]]*)\]/) || [, ''])[1].trim() };
+    if (path === 'data/guide.js') {
+      if (/mushroom|fungi/.test(r)) return { varName: 'MUSHROOMS', label: 'mushroom entries', example: ex('MUSHROOMS') };
+      if (/\bmed(s|ication|icine)?\b/.test(r)) return { varName: 'MEDS', label: 'medication entries', example: ex('MEDS') };
+      if (/plant|forag|edible|berr/.test(r)) return { varName: 'PLANTS', label: 'plant entries', example: ex('PLANTS') };
+      return null;
+    }
+    if (path === 'data/ref.js') {
+      if (/knot/.test(r)) return { varName: 'KNOTS', label: 'knot entries', example: ex('KNOTS') };
+      return null;                              // other ref arrays are ambiguous → full rewrite
+    }
+    return null;
+  }
+  async function appendEntries(path, baseText, cfg, instruction, model, onToken) {
+    const sys = { role: 'system', content:
+      `You are FORGE, adding ${cfg.label} to an offline survival app (${path}).\n`
+      + `Output ONLY the NEW array element(s) to append to the ${cfg.varName} array: JavaScript object literal(s), each ending with a comma, matching EXACTLY the shape/fields of the existing entries.\n`
+      + `NO array brackets, NO "const ${cfg.varName} =", NO code fences, NO markdown, NO prose, NO explanation — output must start with "{" and be valid to paste inside the existing array.\n`
+      + `Write real, specific, genuinely useful content — never placeholders or duplicates.\n`
+      + (cfg.cats ? `Valid category ("cat") values: ${cfg.cats}. Use the one that matches the request.\n` : '')
+      + `Shape of an existing entry:\n${cfg.example}` };
+    const user = { role: 'user', content: `TASK: ${instruction}\n\nReturn only the new ${cfg.varName} object literal(s), each comma-terminated.` };
+    const raw = await LLM.chat([sys, user], onToken, { model, temperature: 0.2, num_ctx: ctxFor(cfg.example.length + instruction.length + 2500), num_predict: -1 });
+    // clean the snippet down to bare comma-separated object literals
+    let snip = extractCode(raw).trim();
+    snip = snip.replace(/^[^[{]*/, '');                       // drop any leading prose
+    snip = snip.replace(/^(?:const|let|var)\s+\w+\s*=\s*/, '').replace(/;?\s*$/, '');
+    snip = snip.replace(/^\[/, '').replace(/\]$/, '').trim();  // drop wrapping [ ] if present
+    if (!snip) throw new Error('the model returned no new entries');
+    if (!snip.endsWith(',')) snip += ',';
+    // validate the snippet as array elements in isolation
+    try { new Function('return [\n' + snip + '\n]'); }
+    catch (e) { throw new Error('new entries have invalid syntax: ' + (e.message || e)); }
+    // deterministic splice right after `const VAR = [`
+    const m = baseText.match(new RegExp('(?:const|let|var)\\s+' + cfg.varName + '\\s*=\\s*\\['));
+    if (!m) throw new Error('could not find the ' + cfg.varName + ' array to append to');
+    const at = m.index + m[0].length;
+    return baseText.slice(0, at) + '\n' + snip + '\n' + baseText.slice(at);
+  }
+  // ── SEARCH/REPLACE edit blocks ────────────────────────────────────────────
+  // The general "stay in the context window" fix: for edits the model outputs only
+  // the small region it's changing (not the whole file), and Forge applies it by
+  // match. Tiny output = no whole-file truncation, and it works for ANY file type.
+  function applyBlock(text, search, replace) {
+    if (search === '') return text.replace(/\n?$/, '') + '\n' + replace + '\n';   // empty SEARCH = append
+    if (text.includes(search)) return text.replace(search, replace);
+    // whitespace-tolerant line match (indentation drift is the usual mismatch cause)
+    const T = text.split('\n'), S = search.split('\n').map(l => l.trim());
+    while (S.length && S[S.length - 1] === '') S.pop();
+    while (S.length && S[0] === '') S.shift();
+    if (!S.length) return null;
+    for (let i = 0; i + S.length <= T.length; i++) {
+      let ok = true;
+      for (let j = 0; j < S.length; j++) { if (T[i + j].trim() !== S[j]) { ok = false; break; } }
+      if (ok) {
+        const before = T.slice(0, i), after = T.slice(i + S.length);
+        return [...before, ...replace.split('\n'), ...after].join('\n');
+      }
+    }
+    return null;
+  }
+  function applyEditBlocks(base, raw) {
+    const re = /<{5,}\s*SEARCH\s*\r?\n([\s\S]*?)\r?\n?={5,}\s*\r?\n([\s\S]*?)\r?\n?>{5,}\s*REPLACE/g;
+    const blocks = [...raw.matchAll(re)];
+    if (!blocks.length) return null;                       // no blocks → caller decides fallback
+    let text = base;
+    for (const b of blocks) {
+      const applied = applyBlock(text, b[1].replace(/\r/g, ''), b[2].replace(/\r/g, ''));
+      if (applied == null) throw new Error('an edit block’s SEARCH text was not found in the file');
+      text = applied;
+    }
+    return text;
+  }
+  async function editViaBlocks(path, base, instruction, model, onToken) {
+    const sys = { role: 'system', content:
+      `You are FORGE, editing ${path} in EMBER (a dependency-free offline app).\n${ARCH}\n\n`
+      + `Make the change using SEARCH/REPLACE edit blocks — do NOT output the whole file. For each region you change, output a block in EXACTLY this format:\n`
+      + `<<<<<<< SEARCH\n(a few lines copied EXACTLY from the current file — enough to be unique)\n=======\n(the replacement lines)\n>>>>>>> REPLACE\n\n`
+      + `Rules:\n- Copy the SEARCH text character-for-character from the current file, indentation included.\n- Keep each block minimal. Output ONLY edit blocks — no prose, no full file, no code fences.\n- To ADD code, SEARCH a nearby unique existing line and repeat it plus your additions in REPLACE.\n- Match the existing code style. Never invent filler or duplicate content.` };
+    const user = { role: 'user', content: `CURRENT ${path}:\n\`\`\`\n${base}\n\`\`\`\n\nCHANGE REQUEST: ${instruction}\n\nOutput only SEARCH/REPLACE edit blocks.` };
+    const raw = await LLM.chat([sys, user], onToken, { model, temperature: 0.2, num_ctx: ctxFor(base.length + instruction.length), num_predict: -1 });
+    return applyEditBlocks(base, raw);
+  }
+
+  // Build one file. Order of preference (each keeps model output small & reliable):
+  //   create → full write · content-array add → append-mode · other edit → edit-blocks
+  // Full rewrite is only the last-resort fallback for SMALL files.
+  async function buildOne(path, action, baseText, goal, why, model, onToken) {
+    const role = why ? '\n\nThis file\'s role in the goal: ' + why : '';
+    if (action === 'create' || !baseText) {
+      return llmRewrite(path, baseText, `GOAL: ${goal}${role}`, model, onToken);
+    }
+    const cfg = CONTENT_RE.test(goal) ? appendConfig(path, goal + ' ' + (why || ''), baseText) : null;
+    if (cfg) return appendEntries(path, baseText, cfg, `${goal}${role}`, model, onToken);
+
+    const instruction = `${goal}${role}`;
+    let viaBlocks = null, blockErr = null;
+    try { viaBlocks = await editViaBlocks(path, baseText, instruction, model, onToken); }
+    catch (e) { blockErr = e; }
+    if (viaBlocks != null) return viaBlocks;
+    // no usable blocks: only risk a whole-file rewrite for small files; big files surface the error
+    if (baseText.length > 8000) throw (blockErr || new Error('the model did not produce valid edit blocks — click Redo to try again'));
+    return llmRewrite(path, baseText, instruction, model, onToken);
+  }
+
+  // Parse an ORDERED list of steps. Each step = one focused change to one file;
+  // multiple steps may target the same file (split a big single-file change up).
+  function parseSteps(raw, files) {
+    let arr = null;
+    const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/);
+    const src = fenced ? fenced[1] : raw;
+    try { arr = JSON.parse(src); } catch (e) {
+      const bracket = src.match(/\[[\s\S]*\]/);
+      if (bracket) { try { arr = JSON.parse(bracket[0]); } catch (e2) {} }
+    }
+    if (!Array.isArray(arr)) return [];
+    return arr.map(x => {
+      if (!x) return null;
+      const file = String(x.file || x.path || '').trim().replace(/^\.?\//, '');
+      if (!file) return null;
+      return { file, action: (x.action === 'create' || !files.includes(file)) ? 'create' : 'edit', step: String(x.step || x.why || x.desc || 'make the change').slice(0, 240), include: true };
+    }).filter(Boolean).slice(0, 10);
+  }
+  // Guardrail: a pure content-add is always ONE step on the right data file, no matter
+  // what the model decomposed — stops content requests from spraying across files.
+  function refineSteps(goal, steps, files) {
+    const g = goal.toLowerCase();
+    const wantsFeature = /\b(module|tool|tab|button|screen|page|feature|calculator|estimator|timer|tracker|map|sidebar|ui|layout|style|theme|colou?r|print|icon|animation|widget|chart|graph|wire|route|handler)\b/.test(g);
+    if (CONTENT_RE.test(goal) && !wantsFeature) {
+      const target = /(morse|knot|radio|frequenc|phonetic|radiation|geiger|fallout|constant)/.test(g) ? 'data/ref.js'
+        : /(plant|mushroom|fungi|forag|medicat|medicine|\bmeds?\b)/.test(g) ? 'data/guide.js'
+        : 'data/kb.js';
+      if (files.includes(target)) return [{ file: target, action: 'edit', step: goal, include: true }];
+    }
+    return steps;
+  }
+
+  // Ask the model for an ordered list of steps. `map` is the file list it sees.
+  async function planSteps(goal, { files, map, model, onToken }) {
+    const sys = { role: 'system', content:
+      `You are FORGE's planner for EMBER, an offline survival console.\n${ARCH}\n\nBreak the GOAL into an ORDERED list of small STEPS. Each step changes ONE file and does ONE focused thing. Multiple steps MAY target the SAME file — split a big single-file change into separate regional steps (e.g. add the data, then wire the handler, then add the style). Fewer steps is better; most requests are a single step.\n\nRULES:\n1. Adding/expanding INFORMATION, guides, sections, entries → ONE step on the data file (survival→data/kb.js; morse/knots/radiation→data/ref.js; plants/mushrooms/meds→data/guide.js). Never touch js/*.js for content.\n2. Changing how a screen LOOKS or BEHAVES → step(s) on that js/*.js (and css/app.css for styling).\n3. A NEW tool/module → create js/<name>.js, then edit index.html (add its <script> before js/app.js), then edit sw.js (add it to ASSETS).\n\nOutput ONLY a JSON array in a \`\`\`json code block, at most 10 items, IN EXECUTION ORDER: {"file":"...","action":"edit"|"create","step":"imperative description of this one change"}. No prose.\n\nExamples:\n- "add security info" → [{"file":"data/kb.js","action":"edit","step":"add 3 Security KB entries about OPSEC, watch rotations and de-escalation"}]\n- "add a Tides tool to the sidebar" → [{"file":"js/tides.js","action":"create","step":"create the Tides module: render() with a tide-time estimator, registered into EMBER_MODULES"},{"file":"index.html","action":"edit","step":"add <script src=\\"js/tides.js\\"> just before js/app.js"},{"file":"sw.js","action":"edit","step":"add 'js/tides.js' to the ASSETS array"}]` };
+    const user = { role: 'user', content: `FILES:\n${map}\n\nGOAL: ${goal}\n\nReturn the ordered JSON steps.` };
+    const raw = await LLM.chat([sys, user], onToken, { model, temperature: 0.1 });
+    return { raw, steps: refineSteps(goal, parseSteps(raw, files), files) };
+  }
+
+  // Run the steps in order. Each one builds on the last step of the same file
+  // that passed validation. Updates each stepRun's status in place, and returns
+  // one result per file for review. Writes nothing to disk.
+  async function runSteps(stepRuns, { goal, model, read, onStep = () => {}, onToken = () => {} }) {
+    const working = {}, orig = {}, order = [];      // per-file accumulated text
+    for (let i = 0; i < stepRuns.length; i++) {
+      const sr = stepRuns[i];
+      sr.status = 'working'; onStep();
+      try {
+        if (!(sr.file in working)) {                 // first step to touch this file
+          orig[sr.file] = sr.action === 'create' ? '' : await read(sr.file);
+          working[sr.file] = orig[sr.file];
+          order.push(sr.file);
+        }
+        const curBase = working[sr.file];
+        const act = curBase === '' ? 'create' : 'edit';
+        const text = await buildOne(sr.file, act, curBase, sr.step, goal, model, (t) => onToken(i, t));
+        const v = ForgeChecks.validate(sr.file, text, orig[sr.file]);
+        sr.v = v;
+        if (v.ok) { working[sr.file] = text; sr.status = 'done'; }   // only advance on a valid step
+        else { sr.status = 'failed'; }
+      } catch (e) { sr.status = 'error'; sr.err = e.message; }
+      onStep();
+    }
+    // aggregate steps into one result per file for the select/redo review
+    return order.map(file => {
+      const fileSteps = stepRuns.filter(s => s.file === file);
+      const fails = fileSteps.filter(s => s.status !== 'done').length;
+      const base = orig[file], text = working[file];
+      const v = ForgeChecks.validate(file, text, base);
+      return { path: file, action: base === '' ? 'create' : 'edit', base, text, v, status: 'done',
+        steps: fileSteps.map(s => s.step), stepFails: fails,
+        include: v.ok && fails === 0 && text !== base };
+    }).filter(r => r.text !== r.base || r.action === 'create');   // drop files nothing changed
+  }
+
+  return { CONTENT_RE, buildSys, ctxFor, extractCode, buildOne, planSteps, runSteps };
+})();
+
+(window.EMBER_MODULES = window.EMBER_MODULES || []).push({
+  id: 'forge', label: 'Forge', desc: 'Let EMBER rewrite its own code from a prompt',
+  icon: '<svg viewBox="0 0 24 24"><path d="M14 7l6 6M4 20l4-1 9.5-9.5a2.1 2.1 0 0 0-3-3L5 16l-1 4z"/><path d="M13.5 6.5l4 4"/></svg>',
+  render(view) {
+    const supported = 'showDirectoryPicker' in window;
+    const { CONTENT_RE, buildSys, ctxFor, extractCode, buildOne, planSteps, runSteps } = ForgePipeline;
 
     let dir = null;           // root directory handle
     let files = [];           // ['index.html','js/app.js', ...]
@@ -433,7 +682,6 @@ Module & helper conventions:
 
     // map a renderer file to the data file that actually holds its content
     const DATA_FOR = { 'js/survival.js': 'data/kb.js', 'js/reference.js': 'data/ref.js', 'js/fieldguide.js': 'data/guide.js' };
-    const CONTENT_RE = /\b(add|adds|more|extra|new|additional|section|sections|information|info|entry|entries|guide|guides|content|topic|topics|article|articles|note|notes|item|items|about)\b/i;
 
     // which model to use for code (picker if present, else stored/default best)
     // Auto-upgrade the pinned Forge model off any tiny/unavailable model to the best
@@ -461,198 +709,22 @@ Module & helper conventions:
       if (pv && !( !/cod(er|e)/i.test(pv) && modelParams(pv) && modelParams(pv) < 5 )) return pv;
       return pinned;
     }
-    // shared system prompt for any single-file rewrite (single-file mode AND agent mode)
-    function buildSys(path) {
-      const dataHint = /^data\//.test(path)
-        ? `\n\nThis is a CONTENT/data file. To add information, APPEND new objects to the existing array, copying the exact shape of the entries already there (same fields). For data/kb.js use an existing category string for "cat" (e.g. "Weather") so it shows under that filter. Write real, specific, genuinely useful survival content — do NOT invent placeholders, headings without substance, or repeat existing text.`
-        : '';
-      return `You are FORGE, the code engine inside EMBER, an offline survival console. You rewrite one file at a time.\n${ARCH}\n\nRULES:\n- Output ONLY the COMPLETE, updated contents of the target file, inside a single fenced code block. No prose, no explanation, no partial snippets.\n- Preserve everything that works; make the smallest change that satisfies the request.\n- Never invent filler, duplicate existing content, or add empty/placeholder sections. Every addition must be real and useful.\n- Keep it dependency-free and offline. Match the existing code style.\n- Return the WHOLE file every time — never truncate or use "…". Balanced brackets, parens, and quotes.\n- If the request is unsafe or impossible, output the original file unchanged.${dataHint}`;
-    }
     async function readFileText(p) { const fh = await fileHandle(p); return (await fh.getFile()).text(); }
-
-    // Core single-file rewrite used by the agent: returns the full new file text.
-    // Size the context window to the file: input tokens (~chars/3.3) for the current
-    // file + prompt, PLUS room for the model to re-emit the whole file, +headroom.
-    // Rounded to 2K, clamped to [8K, 32K]. Without this, big files silently truncate.
-    function ctxFor(chars) {
-      const tokens = Math.ceil((chars * 2) / 3.3) + 3000;
-      return Math.min(32768, Math.max(8192, Math.ceil(tokens / 2048) * 2048));
-    }
-    async function llmRewrite(path, baseText, instruction, model, onToken) {
-      const isNew = !baseText;
-      const user = { role: 'user', content:
-        `TARGET FILE: ${path}\n\n${isNew ? 'This is a NEW file to CREATE from scratch.' : 'CURRENT CONTENTS:\n```\n' + baseText + '\n```'}\n\nCHANGE REQUEST: ${instruction}\n\nReturn the full contents of ${path} as one fenced code block.` };
-      const num_ctx = ctxFor((baseText || '').length + instruction.length);
-      const raw = await LLM.chat([{ role: 'system', content: buildSys(path) }, user], onToken, { model, temperature: 0.2, num_ctx, num_predict: -1 });
-      return extractCode(raw);
-    }
-
-    // ── APPEND MODE ───────────────────────────────────────────────────────────
-    // Adding content to a big data file by regenerating the WHOLE file (46KB) is
-    // unreliable on any local model — it drops or truncates something. Instead the
-    // model writes ONLY the new array element(s) (~1KB) and Forge splices them into
-    // the array. Deterministic insertion = no more whole-file corruption.
-    function sampleEntry(text, marker) {
-      let i = text.indexOf(marker); if (i < 0) return '{ … }';
-      const b = text.indexOf('{', i); if (b < 0) return '{ … }';
-      return text.slice(b, b + 700);
-    }
-    function appendConfig(path, req, baseText) {
-      const r = (req || '').toLowerCase();
-      const ex = (m) => sampleEntry(baseText, m);
-      if (path === 'data/kb.js') return { varName: 'KB', label: 'survival guide entries', example: ex('{ id:'), cats: (baseText.match(/KB_CATS\s*=\s*\[([^\]]*)\]/) || [, ''])[1].trim() };
-      if (path === 'data/guide.js') {
-        if (/mushroom|fungi/.test(r)) return { varName: 'MUSHROOMS', label: 'mushroom entries', example: ex('MUSHROOMS') };
-        if (/\bmed(s|ication|icine)?\b/.test(r)) return { varName: 'MEDS', label: 'medication entries', example: ex('MEDS') };
-        if (/plant|forag|edible|berr/.test(r)) return { varName: 'PLANTS', label: 'plant entries', example: ex('PLANTS') };
-        return null;
-      }
-      if (path === 'data/ref.js') {
-        if (/knot/.test(r)) return { varName: 'KNOTS', label: 'knot entries', example: ex('KNOTS') };
-        return null;                              // other ref arrays are ambiguous → full rewrite
-      }
-      return null;
-    }
-    async function appendEntries(path, baseText, cfg, instruction, model, onToken) {
-      const sys = { role: 'system', content:
-        `You are FORGE, adding ${cfg.label} to an offline survival app (${path}).\n`
-        + `Output ONLY the NEW array element(s) to append to the ${cfg.varName} array: JavaScript object literal(s), each ending with a comma, matching EXACTLY the shape/fields of the existing entries.\n`
-        + `NO array brackets, NO "const ${cfg.varName} =", NO code fences, NO markdown, NO prose, NO explanation — output must start with "{" and be valid to paste inside the existing array.\n`
-        + `Write real, specific, genuinely useful content — never placeholders or duplicates.\n`
-        + (cfg.cats ? `Valid category ("cat") values: ${cfg.cats}. Use the one that matches the request.\n` : '')
-        + `Shape of an existing entry:\n${cfg.example}` };
-      const user = { role: 'user', content: `TASK: ${instruction}\n\nReturn only the new ${cfg.varName} object literal(s), each comma-terminated.` };
-      const raw = await LLM.chat([sys, user], onToken, { model, temperature: 0.2, num_ctx: ctxFor(cfg.example.length + instruction.length + 2500), num_predict: -1 });
-      // clean the snippet down to bare comma-separated object literals
-      let snip = extractCode(raw).trim();
-      snip = snip.replace(/^[^[{]*/, '');                       // drop any leading prose
-      snip = snip.replace(/^(?:const|let|var)\s+\w+\s*=\s*/, '').replace(/;?\s*$/, '');
-      snip = snip.replace(/^\[/, '').replace(/\]$/, '').trim();  // drop wrapping [ ] if present
-      if (!snip) throw new Error('the model returned no new entries');
-      if (!snip.endsWith(',')) snip += ',';
-      // validate the snippet as array elements in isolation
-      try { new Function('return [\n' + snip + '\n]'); }
-      catch (e) { throw new Error('new entries have invalid syntax: ' + (e.message || e)); }
-      // deterministic splice right after `const VAR = [`
-      const m = baseText.match(new RegExp('(?:const|let|var)\\s+' + cfg.varName + '\\s*=\\s*\\['));
-      if (!m) throw new Error('could not find the ' + cfg.varName + ' array to append to');
-      const at = m.index + m[0].length;
-      return baseText.slice(0, at) + '\n' + snip + '\n' + baseText.slice(at);
-    }
-    // ── SEARCH/REPLACE edit blocks ────────────────────────────────────────────
-    // The general "stay in the context window" fix: for edits the model outputs only
-    // the small region it's changing (not the whole file), and Forge applies it by
-    // match. Tiny output = no whole-file truncation, and it works for ANY file type.
-    function applyBlock(text, search, replace) {
-      if (search === '') return text.replace(/\n?$/, '') + '\n' + replace + '\n';   // empty SEARCH = append
-      if (text.includes(search)) return text.replace(search, replace);
-      // whitespace-tolerant line match (indentation drift is the usual mismatch cause)
-      const T = text.split('\n'), S = search.split('\n').map(l => l.trim());
-      while (S.length && S[S.length - 1] === '') S.pop();
-      while (S.length && S[0] === '') S.shift();
-      if (!S.length) return null;
-      for (let i = 0; i + S.length <= T.length; i++) {
-        let ok = true;
-        for (let j = 0; j < S.length; j++) { if (T[i + j].trim() !== S[j]) { ok = false; break; } }
-        if (ok) {
-          const before = T.slice(0, i), after = T.slice(i + S.length);
-          return [...before, ...replace.split('\n'), ...after].join('\n');
-        }
-      }
-      return null;
-    }
-    function applyEditBlocks(base, raw) {
-      const re = /<{5,}\s*SEARCH\s*\r?\n([\s\S]*?)\r?\n?={5,}\s*\r?\n([\s\S]*?)\r?\n?>{5,}\s*REPLACE/g;
-      const blocks = [...raw.matchAll(re)];
-      if (!blocks.length) return null;                       // no blocks → caller decides fallback
-      let text = base;
-      for (const b of blocks) {
-        const applied = applyBlock(text, b[1].replace(/\r/g, ''), b[2].replace(/\r/g, ''));
-        if (applied == null) throw new Error('an edit block’s SEARCH text was not found in the file');
-        text = applied;
-      }
-      return text;
-    }
-    async function editViaBlocks(path, base, instruction, model, onToken) {
-      const sys = { role: 'system', content:
-        `You are FORGE, editing ${path} in EMBER (a dependency-free offline app).\n${ARCH}\n\n`
-        + `Make the change using SEARCH/REPLACE edit blocks — do NOT output the whole file. For each region you change, output a block in EXACTLY this format:\n`
-        + `<<<<<<< SEARCH\n(a few lines copied EXACTLY from the current file — enough to be unique)\n=======\n(the replacement lines)\n>>>>>>> REPLACE\n\n`
-        + `Rules:\n- Copy the SEARCH text character-for-character from the current file, indentation included.\n- Keep each block minimal. Output ONLY edit blocks — no prose, no full file, no code fences.\n- To ADD code, SEARCH a nearby unique existing line and repeat it plus your additions in REPLACE.\n- Match the existing code style. Never invent filler or duplicate content.` };
-      const user = { role: 'user', content: `CURRENT ${path}:\n\`\`\`\n${base}\n\`\`\`\n\nCHANGE REQUEST: ${instruction}\n\nOutput only SEARCH/REPLACE edit blocks.` };
-      const raw = await LLM.chat([sys, user], onToken, { model, temperature: 0.2, num_ctx: ctxFor(base.length + instruction.length), num_predict: -1 });
-      return applyEditBlocks(base, raw);
-    }
-
-    // Build one file. Order of preference (each keeps model output small & reliable):
-    //   create → full write · content-array add → append-mode · other edit → edit-blocks
-    // Full rewrite is only the last-resort fallback for SMALL files.
-    async function buildOne(path, action, baseText, goal, why, model, onToken) {
-      const role = why ? '\n\nThis file\'s role in the goal: ' + why : '';
-      if (action === 'create' || !baseText) {
-        return llmRewrite(path, baseText, `GOAL: ${goal}${role}`, model, onToken);
-      }
-      const cfg = CONTENT_RE.test(goal) ? appendConfig(path, goal + ' ' + (why || ''), baseText) : null;
-      if (cfg) return appendEntries(path, baseText, cfg, `${goal}${role}`, model, onToken);
-
-      const instruction = `${goal}${role}`;
-      let viaBlocks = null, blockErr = null;
-      try { viaBlocks = await editViaBlocks(path, baseText, instruction, model, onToken); }
-      catch (e) { blockErr = e; }
-      if (viaBlocks != null) return viaBlocks;
-      // no usable blocks: only risk a whole-file rewrite for small files; big files surface the error
-      if (baseText.length > 8000) throw (blockErr || new Error('the model did not produce valid edit blocks — click Redo to try again'));
-      return llmRewrite(path, baseText, instruction, model, onToken);
-    }
 
     // ── multi-file AGENT ──────────────────────────────────────────────────────
     function repoMap() {
       return files.map(p => `- ${p}${fileRole(p) ? '  (' + fileRole(p).replace(/<[^>]+>/g, '') + ')' : ''}`).join('\n');
     }
-    // Parse an ORDERED list of steps. Each step = one focused change to one file;
-    // multiple steps may target the same file (split a big single-file change up).
-    function parseSteps(raw) {
-      let arr = null;
-      const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/);
-      const src = fenced ? fenced[1] : raw;
-      try { arr = JSON.parse(src); } catch (e) {
-        const bracket = src.match(/\[[\s\S]*\]/);
-        if (bracket) { try { arr = JSON.parse(bracket[0]); } catch (e2) {} }
-      }
-      if (!Array.isArray(arr)) return [];
-      return arr.map(x => {
-        if (!x) return null;
-        const file = String(x.file || x.path || '').trim().replace(/^\.?\//, '');
-        if (!file) return null;
-        return { file, action: (x.action === 'create' || !files.includes(file)) ? 'create' : 'edit', step: String(x.step || x.why || x.desc || 'make the change').slice(0, 240), include: true };
-      }).filter(Boolean).slice(0, 10);
-    }
-    // Guardrail: a pure content-add is always ONE step on the right data file, no matter
-    // what the model decomposed — stops content requests from spraying across files.
-    function refineSteps(goal, steps) {
-      const g = goal.toLowerCase();
-      const wantsFeature = /\b(module|tool|tab|button|screen|page|feature|calculator|estimator|timer|tracker|map|sidebar|ui|layout|style|theme|colou?r|print|icon|animation|widget|chart|graph|wire|route|handler)\b/.test(g);
-      if (CONTENT_RE.test(goal) && !wantsFeature) {
-        const target = /(morse|knot|radio|frequenc|phonetic|radiation|geiger|fallout|constant)/.test(g) ? 'data/ref.js'
-          : /(plant|mushroom|fungi|forag|medicat|medicine|\bmeds?\b)/.test(g) ? 'data/guide.js'
-          : 'data/kb.js';
-        if (files.includes(target)) return [{ file: target, action: 'edit', step: goal, include: true }];
-      }
-      return steps;
-    }
     async function agentPlan(goal) {
       const st = window.EMBER.llmStatus;
       if (!st || !st.online) { tell(...OFFLINE); return; }
       agent = { goal, phase: 'planning', planText: '' }; draw();
-      const sys = { role: 'system', content:
-        `You are FORGE's planner for EMBER, an offline survival console.\n${ARCH}\n\nBreak the GOAL into an ORDERED list of small STEPS. Each step changes ONE file and does ONE focused thing. Multiple steps MAY target the SAME file — split a big single-file change into separate regional steps (e.g. add the data, then wire the handler, then add the style). Fewer steps is better; most requests are a single step.\n\nRULES:\n1. Adding/expanding INFORMATION, guides, sections, entries → ONE step on the data file (survival→data/kb.js; morse/knots/radiation→data/ref.js; plants/mushrooms/meds→data/guide.js). Never touch js/*.js for content.\n2. Changing how a screen LOOKS or BEHAVES → step(s) on that js/*.js (and css/app.css for styling).\n3. A NEW tool/module → create js/<name>.js, then edit index.html (add its <script> before js/app.js), then edit sw.js (add it to ASSETS).\n\nOutput ONLY a JSON array in a \`\`\`json code block, at most 10 items, IN EXECUTION ORDER: {"file":"...","action":"edit"|"create","step":"imperative description of this one change"}. No prose.\n\nExamples:\n- "add security info" → [{"file":"data/kb.js","action":"edit","step":"add 3 Security KB entries about OPSEC, watch rotations and de-escalation"}]\n- "add a Tides tool to the sidebar" → [{"file":"js/tides.js","action":"create","step":"create the Tides module: render() with a tide-time estimator, registered into EMBER_MODULES"},{"file":"index.html","action":"edit","step":"add <script src=\\"js/tides.js\\"> just before js/app.js"},{"file":"sw.js","action":"edit","step":"add 'js/tides.js' to the ASSETS array"}]` };
-      const user = { role: 'user', content: `FILES:\n${repoMap()}\n\nGOAL: ${goal}\n\nReturn the ordered JSON steps.` };
       try {
-        const raw = await LLM.chat([sys, user], (t) => {
+        const { raw, steps } = await planSteps(goal, { files, map: repoMap(), model: currentModel(), onToken: (t) => {
           agent.planText = (agent.planText + t).slice(-1200);
           const e = root.querySelector('#ag-stream'); if (e) { e.textContent = agent.planText; e.scrollTop = e.scrollHeight; }
-        }, { model: currentModel(), temperature: 0.1 });
-        agent.steps = refineSteps(goal, parseSteps(raw));
+        } });
+        agent.steps = steps;
         agent.steps.forEach(s => s.include = true);
         agent.phase = agent.steps.length ? 'plan' : 'plan-fail';
         agent.raw = raw;
@@ -666,39 +738,11 @@ Module & helper conventions:
       agent.phase = 'building';
       agent.stepRuns = steps.map(s => ({ ...s, status: 'pending', stream: '' }));
       draw();
-      const working = {}, orig = {}, order = [];      // per-file accumulated text
-      for (let i = 0; i < agent.stepRuns.length; i++) {
+      agent.results = await runSteps(agent.stepRuns, { goal: agent.goal, model, read: readFileText, onStep: draw, onToken: (i, t) => {
         const sr = agent.stepRuns[i];
-        sr.status = 'working'; draw();
-        try {
-          if (!(sr.file in working)) {                 // first step to touch this file
-            orig[sr.file] = sr.action === 'create' ? '' : await readFileText(sr.file);
-            working[sr.file] = orig[sr.file];
-            order.push(sr.file);
-          }
-          const curBase = working[sr.file];
-          const act = curBase === '' ? 'create' : 'edit';
-          const text = await buildOne(sr.file, act, curBase, sr.step, agent.goal, model, (t) => {
-            sr.stream = (sr.stream + t).slice(-500);
-            const e = root.querySelector('#ag-stream-' + i); if (e) { e.textContent = sr.stream; e.scrollTop = e.scrollHeight; }
-          });
-          const v = validate(sr.file, text, orig[sr.file]);
-          sr.v = v;
-          if (v.ok) { working[sr.file] = text; sr.status = 'done'; }   // only advance on a valid step
-          else { sr.status = 'failed'; }
-        } catch (e) { sr.status = 'error'; sr.err = e.message; }
-        draw();
-      }
-      // aggregate steps into one result per file for the select/redo review
-      agent.results = order.map(file => {
-        const fileSteps = agent.stepRuns.filter(s => s.file === file);
-        const fails = fileSteps.filter(s => s.status !== 'done').length;
-        const base = orig[file], text = working[file];
-        const v = validate(file, text, base);
-        return { path: file, action: base === '' ? 'create' : 'edit', base, text, v, status: 'done',
-          steps: fileSteps.map(s => s.step), stepFails: fails,
-          include: v.ok && fails === 0 && text !== base };
-      }).filter(r => r.text !== r.base || r.action === 'create');   // drop files nothing changed
+        sr.stream = (sr.stream + t).slice(-500);
+        const e = root.querySelector('#ag-stream-' + i); if (e) { e.textContent = sr.stream; e.scrollTop = e.scrollHeight; }
+      } });
       agent.phase = 'review';
       draw();
     }
@@ -788,24 +832,6 @@ Module & helper conventions:
       } catch (e) { proposal = { text: '', busy: false, error: e.message, req: reqText }; }
       draw();
     }
-    // Robustly pull file text out of a model response. Handles: a clean fenced
-    // block; a block whose CLOSING fence was truncated/missing (the bug that
-    // corrupted kb.js); an inner fenced block; or no fence at all. Never returns
-    // a string that still starts/ends with a ``` fence.
-    function extractCode(s) {
-      let t = (s || '').trim();
-      const open = t.match(/^```[a-zA-Z0-9]*[ \t]*\r?\n/);
-      if (open) {                                   // whole output is (or starts as) a fenced block
-        t = t.slice(open[0].length);
-        t = t.replace(/\r?\n?```[a-zA-Z0-9]*[ \t]*$/, '');   // drop trailing fence if present
-      } else {
-        const inner = t.match(/```[a-zA-Z0-9]*[ \t]*\r?\n([\s\S]*?)```/);
-        if (inner) t = inner[1];
-      }
-      // final guard: strip any stray leading/trailing fence lines left behind
-      t = t.replace(/^```[a-zA-Z0-9]*[ \t]*\r?\n/, '').replace(/\r?\n?```[a-zA-Z0-9]*[ \t]*$/, '');
-      return t.replace(/\s+$/, '');
-    }
     // absolute last-resort guard used right before writing to disk
     function scrubFences(t) {
       return String(t == null ? '' : t)
@@ -843,7 +869,7 @@ Module & helper conventions:
       return models.slice().sort((a, b) => score(b) - score(a))[0] || fallback || '';
     }
 
-    const { checkSyntax, validate } = ForgeChecks;
+    const { validate } = ForgeChecks;
 
     async function apply() {
       if (!proposal || !cur) return;
