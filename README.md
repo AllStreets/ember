@@ -110,7 +110,7 @@ EMBER/
 
 - **No bundler, no framework, no dependencies.** Vanilla ES modules; the source you read is the code that runs. The `package.json` only holds two checks, and nothing it runs ships with the app.
 - **Tests:** `npm test` runs the `node:test` suites in `tests/` against the localStorage wrapper (`js/store.js`) and the data files (`data/kb.js`, `data/ref.js`, `data/guide.js`). It needs Node 18 or newer, no network and no Ollama. It exits non-zero if anything fails. `forge-selftest.mjs` is not part of it, because it needs a local model.
-- **Build check:** `npm run build` runs `node --check` on every `.js`, `.mjs` and `.cjs` file in the repo and exits non-zero on the first syntax error it finds in any of them. It produces no output files.
+- **Build check:** `npm run build` runs `node --check` on every `.js`, `.mjs` and `.cjs` file in the repo (skipping `node_modules` and `.github`), reports each file that fails, and exits non-zero at the end if any did. It produces no output files.
 - **Zero external requests.** No CDN fonts, scripts or images. Search the source and the only host it contacts is `localhost`.
 - **Light on power.** A warm dark theme, the system font stack, and very little animation.
 - **PWA offline shell.** The service worker caches every file on first load; updates are picked up when you're back online.
