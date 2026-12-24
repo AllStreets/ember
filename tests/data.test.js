@@ -57,3 +57,30 @@ test('guide: plants, mushrooms and meds are non-empty lists', () => {
     assert.ok(Array.isArray(list) && list.length > 0);
   }
 });
+
+const organisms = [...guide.PLANTS, ...guide.MUSHROOMS];
+// status is the danger flag: it drives the card's badge and its "Do not eat" label.
+const DANGER = ['toxic', 'deadly'];
+const filled = (v) => typeof v === 'string' && v.trim() !== '';
+
+test('guide: every plant and mushroom has a known status', () => {
+  for (const e of organisms) {
+    assert.ok(['edible', 'caution', ...DANGER].includes(e.status), `${e.id}: missing or unknown status ${e.status}`);
+  }
+});
+
+// Listed by hand so a dangerous entry relabelled as edible or caution is caught.
+test('guide: known dangerous entries keep their danger flag', () => {
+  for (const id of ['water-hemlock', 'poison-hemlock', 'nightshade', 'foxglove', 'pokeweed',
+    'shroom-warn', 'death-cap', 'destroying-angel', 'false-morel']) {
+    const e = organisms.find((o) => o.id === id);
+    assert.ok(e, 'missing dangerous entry: ' + id);
+    assert.ok(DANGER.includes(e.status), `${id}: must be toxic or deadly, got ${e.status}`);
+  }
+});
+
+test('guide: toxic and deadly entries carry a look-alike warning', () => {
+  for (const e of organisms.filter((o) => DANGER.includes(o.status))) {
+    assert.ok(filled(e.lookalike), e.id + ': missing look-alike warning');
+  }
+});
