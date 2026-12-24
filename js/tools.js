@@ -1,8 +1,54 @@
 'use strict';
+// Pure calculator and converter maths, kept free of the DOM so tests can load it.
+const ToolMath = (() => {
+  // ── safe recursive-descent math parser (no eval) ──
+  function evaluate(src, degMode) {
+    let i = 0; const s = src.replace(/\s+/g, '').replace(/×/g, '*').replace(/÷/g, '/').replace(/−/g, '-').replace(/π/g, 'pi');
+    const peek = () => s[i];
+    const FN = { sqrt: Math.sqrt, cbrt: Math.cbrt, abs: Math.abs, ln: Math.log, log: x => Math.log10(x), exp: Math.exp,
+      sin: trig(Math.sin), cos: trig(Math.cos), tan: trig(Math.tan),
+      asin: itrig(Math.asin), acos: itrig(Math.acos), atan: itrig(Math.atan), round: Math.round, floor: Math.floor, ceil: Math.ceil };
+    function trig(f) { return x => f(degMode ? x * Math.PI / 180 : x); }
+    function itrig(f) { return x => { const r = f(x); return degMode ? r * 180 / Math.PI : r; }; }
+    function num() {
+      if (peek() === '(') { i++; const v = expr(); if (peek() === ')') i++; return v; }
+      // identifier (function or constant)
+      let m = /^[a-z]+/.exec(s.slice(i));
+      if (m) {
+        const id = m[0]; i += id.length;
+        if (id === 'pi') return Math.PI; if (id === 'e') return Math.E;
+        if (FN[id]) { if (peek() === '(') { i++; const arg = expr(); if (peek() === ')') i++; return FN[id](arg); } return FN[id](num()); }
+        throw new Error('unknown: ' + id);
+      }
+      m = /^[0-9]*\.?[0-9]+([eE][-+]?[0-9]+)?/.exec(s.slice(i));
+      if (!m) throw new Error('syntax');
+      i += m[0].length; return parseFloat(m[0]);
+    }
+    function unary() { if (peek() === '-') { i++; return -unary(); } if (peek() === '+') { i++; return unary(); } return num(); }
+    function pow() { let a = unary(); while (peek() === '^') { i++; a = Math.pow(a, unary()); } return a; }
+    function term() { let a = pow(); while (peek() === '*' || peek() === '/' || peek() === '%') { const op = s[i++]; const b = pow(); a = op === '*' ? a * b : op === '/' ? a / b : a % b; } return a; }
+    function expr() { let a = term(); while (peek() === '+' || peek() === '-') { const op = s[i++]; const b = term(); a = op === '+' ? a + b : a - b; } return a; }
+    const v = expr(); if (i < s.length) throw new Error('syntax'); return v;
+  }
+
+  function temp(v, from, to) {
+    let c = from === '°C' ? v : from === '°F' ? (v - 32) * 5 / 9 : v - 273.15;
+    return to === '°C' ? c : to === '°F' ? c * 9 / 5 + 32 : c + 273.15;
+  }
+  // CONV comes from data/ref.js; temperature needs offsets, so it is not a factor table.
+  function convert(cat, v, from, to) {
+    if (cat === 'temperature') return temp(v, from, to);
+    const U = CONV[cat].units;
+    return v * U[from] / U[to];
+  }
+  return { evaluate, convert };
+})();
+
 (window.EMBER_MODULES = window.EMBER_MODULES || []).push({
   id: 'tools', label: 'Tools', desc: 'Calculator, unit converter & key constants',
   icon: '<svg viewBox="0 0 24 24"><rect x="4" y="2" width="16" height="20" rx="2"/><path d="M8 6h8M8 10h8M8 14h3M8 18h3M14 14h2v4h-2z"/></svg>',
   render(view) {
+    const { evaluate, convert } = ToolMath;
     let tab = 'calc';
     view.innerHTML = `<div class="view-wrap">
       <div class="tabs"><button class="tab" data-t="calc">Calculator</button>
@@ -10,36 +56,6 @@
       <div id="tl-body"></div></div>`;
     const body = view.querySelector('#tl-body');
     view.querySelectorAll('.tab').forEach(b => b.onclick = () => { tab = b.dataset.t; view.querySelectorAll('.tab').forEach(x => x.classList.toggle('on', x === b)); draw(); });
-
-    // ── safe recursive-descent math parser (no eval) ──
-    function evaluate(src, degMode) {
-      let i = 0; const s = src.replace(/\s+/g, '').replace(/×/g, '*').replace(/÷/g, '/').replace(/−/g, '-').replace(/π/g, 'pi');
-      const peek = () => s[i];
-      const FN = { sqrt: Math.sqrt, cbrt: Math.cbrt, abs: Math.abs, ln: Math.log, log: x => Math.log10(x), exp: Math.exp,
-        sin: trig(Math.sin), cos: trig(Math.cos), tan: trig(Math.tan),
-        asin: itrig(Math.asin), acos: itrig(Math.acos), atan: itrig(Math.atan), round: Math.round, floor: Math.floor, ceil: Math.ceil };
-      function trig(f) { return x => f(degMode ? x * Math.PI / 180 : x); }
-      function itrig(f) { return x => { const r = f(x); return degMode ? r * 180 / Math.PI : r; }; }
-      function num() {
-        if (peek() === '(') { i++; const v = expr(); if (peek() === ')') i++; return v; }
-        // identifier (function or constant)
-        let m = /^[a-z]+/.exec(s.slice(i));
-        if (m) {
-          const id = m[0]; i += id.length;
-          if (id === 'pi') return Math.PI; if (id === 'e') return Math.E;
-          if (FN[id]) { if (peek() === '(') { i++; const arg = expr(); if (peek() === ')') i++; return FN[id](arg); } return FN[id](num()); }
-          throw new Error('unknown: ' + id);
-        }
-        m = /^[0-9]*\.?[0-9]+([eE][-+]?[0-9]+)?/.exec(s.slice(i));
-        if (!m) throw new Error('syntax');
-        i += m[0].length; return parseFloat(m[0]);
-      }
-      function unary() { if (peek() === '-') { i++; return -unary(); } if (peek() === '+') { i++; return unary(); } return num(); }
-      function pow() { let a = unary(); while (peek() === '^') { i++; a = Math.pow(a, unary()); } return a; }
-      function term() { let a = pow(); while (peek() === '*' || peek() === '/' || peek() === '%') { const op = s[i++]; const b = pow(); a = op === '*' ? a * b : op === '/' ? a / b : a % b; } return a; }
-      function expr() { let a = term(); while (peek() === '+' || peek() === '-') { const op = s[i++]; const b = term(); a = op === '+' ? a + b : a - b; } return a; }
-      const v = expr(); if (i < s.length) throw new Error('syntax'); return v;
-    }
 
     function drawCalc() {
       const keys = ['sin', 'cos', 'tan', 'DEG', 'C',
@@ -91,15 +107,9 @@
         fromSel.innerHTML = u.map(x => `<option>${x}</option>`).join('');
         toSel.innerHTML = u.map((x, i) => `<option ${i === 1 ? 'selected' : ''}>${x}</option>`).join('');
       }
-      function temp(v, from, to) {
-        let c = from === '°C' ? v : from === '°F' ? (v - 32) * 5 / 9 : v - 273.15;
-        return to === '°C' ? c : to === '°F' ? c * 9 / 5 + 32 : c + 273.15;
-      }
       function conv() {
         const v = EMBER.num(inp.value, 0);
-        let r;
-        if (cat === 'temperature') r = temp(v, fromSel.value, toSel.value);
-        else { const U = CONV[cat].units; r = v * U[fromSel.value] / U[toSel.value]; }
+        const r = convert(cat, v, fromSel.value, toSel.value);
         outp.value = isFinite(r) ? +r.toPrecision(8) : '—';
       }
       catSel.onchange = () => { cat = catSel.value; fillUnits(); conv(); };
