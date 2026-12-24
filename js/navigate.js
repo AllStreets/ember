@@ -34,7 +34,7 @@ const NavMath = (() => {
     const CARD = ['N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE', 'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW'];
     const cardinal = d => CARD[Math.round(d / 22.5) % 16];
     const fmtDur = h => { if (!isFinite(h) || h <= 0) return '—'; const m = Math.round(h * 60); return m < 60 ? m + ' min' : Math.floor(m / 60) + ' h ' + (m % 60) + ' min'; };
-    const parseCoord = v => { const p = String(v).split(/[, ]+/).map(Number).filter(x => isFinite(x)); return p.length >= 2 ? { lat: p[0], lng: p[1] } : null; };
+    const parseCoord = v => { const p = String(v).split(/[,\s]+/).filter(Boolean).map(Number).filter(x => isFinite(x)); return p.length >= 2 ? { lat: p[0], lng: p[1] } : null; };
 
     let tab = 'dist';
     view.innerHTML = `<div class="view-wrap">
@@ -177,7 +177,7 @@ const NavMath = (() => {
           </div><button class="btn sm ghost" id="cv-more" style="margin-top:10px">Full navigation guide</button></div>
       </div>`;
       const dec = body.querySelector('#cv-dec'), out = body.querySelector('#cv-out');
-      const toDMS = (v, pos, neg) => { const h = v >= 0 ? pos : neg; v = Math.abs(v); const d = Math.floor(v); const mF = (v - d) * 60; const m = Math.floor(mF); const s = ((mF - m) * 60).toFixed(1); return `${d}° ${m}' ${s}" ${h}`; };
+      const toDMS = (v, pos, neg) => { const h = v >= 0 ? pos : neg; const t = Math.round(Math.abs(v) * 36000); /* tenths of a second, rounded before splitting so 60.0" carries */ const d = Math.floor(t / 36000); const m = Math.floor(t % 36000 / 600); const s = (t % 600 / 10).toFixed(1); return `${d}° ${m}' ${s}" ${h}`; };
       const conv = () => {
         const p = parseCoord(dec.value);
         out.innerHTML = p ? `DMS lat &nbsp;${toDMS(p.lat, 'N', 'S')}<br>DMS lng ${toDMS(p.lng, 'E', 'W')}<br><span class="dim">decimal ${p.lat.toFixed(5)}, ${p.lng.toFixed(5)}</span>` : '<span class="dim">Enter "lat, lng" in decimal degrees.</span>';
