@@ -1,4 +1,21 @@
 'use strict';
+// Pure power-budget maths, kept free of the DOM so tests can load it.
+const PowerMath = (() => {
+  // load and panel in watts, hours and sun in hours per day, batt in Wh,
+  // eff as a fraction, held to 0.3..1.
+  const budget = ({ load, hours, batt, panel, sun, eff: rawEff }) => {
+    const eff = Math.min(1, Math.max(0.3, rawEff));
+    const useWh = load * hours;               // daily consumption
+    const genWh = panel * sun * eff;          // daily solar harvest
+    const net = genWh - useWh;
+    const battHrs = batt / load;              // runtime on full battery, no sun
+    const sustainable = net >= 0;             // breaking even counts as sustaining
+    const daysLeft = sustainable ? null : batt / -net;  // until a full battery empties
+    return { eff, useWh, genWh, net, battHrs, sustainable, daysLeft };
+  };
+  return { budget };
+})();
+
 (window.EMBER_MODULES = window.EMBER_MODULES || []).push({
   id: 'power', label: 'Power', desc: 'Solar & battery budget — keep the laptop alive',
   icon: '<svg viewBox="0 0 24 24"><path d="M12 2v8M12 2L8 8h8z"/><rect x="6" y="10" width="12" height="12" rx="2"/><path d="M12 14v4"/></svg>',
@@ -35,14 +52,10 @@
       const batt = EMBER.num(view.querySelector('#p-batt').value, 300);
       const panel = EMBER.num(view.querySelector('#p-panel').value, 100);
       const sun = EMBER.num(view.querySelector('#p-sun').value, 4);
-      const eff = Math.min(1, Math.max(0.3, EMBER.num(view.querySelector('#p-eff').value, 0.8)));
+      const { eff, useWh, genWh, net, battHrs, sustainable, daysLeft } = PowerMath.budget(
+        { load, hours, batt, panel, sun, eff: EMBER.num(view.querySelector('#p-eff').value, 0.8) });
       Store.set('power.cfg', { load, hours, batt, panel, sun, eff });
-      const useWh = load * hours;               // daily consumption
-      const genWh = panel * sun * eff;          // daily solar harvest
-      const net = genWh - useWh;
-      const battHrs = batt / load;              // runtime on full battery, no sun
-      const sustainable = net >= 0;
-      const netCls = net >= 0 ? 'go' : 'danger';
+      const netCls = sustainable ? 'go' : 'danger';
       out.innerHTML = `
         <div class="card"><div class="eyebrow">Uses / day</div><div class="stat">${Math.round(useWh)}</div><div class="dim">Wh consumed</div></div>
         <div class="card"><div class="eyebrow">Solar / day</div><div class="stat">${Math.round(genWh)}</div><div class="dim">Wh harvested</div></div>
@@ -50,7 +63,7 @@
         <div class="card"><div class="eyebrow">Battery alone</div><div class="stat-sm">${battHrs.toFixed(1)} h</div><div class="dim">runtime with no sun</div></div>
         <div class="card" style="grid-column:1/-1"><div class="row" style="justify-content:space-between">
           <div><span class="pill ${netCls}">${sustainable ? 'SUSTAINABLE indefinitely' : 'DRAWING DOWN the battery'}</span>
-          ${!sustainable ? `<span class="dim" style="margin-left:10px">battery empties in ~${(batt / -net).toFixed(1)} days at this rate</span>`
+          ${!sustainable ? `<span class="dim" style="margin-left:10px">battery empties in ~${daysLeft.toFixed(1)} days at this rate</span>`
           : `<span class="dim" style="margin-left:10px">surplus tops the battery back up — cushion for cloudy days</span>`}</div></div></div>`;
     }
     ids.forEach(id => view.querySelector('#' + id).addEventListener('input', calc));
