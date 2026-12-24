@@ -1,4 +1,14 @@
 'use strict';
+// Days of water and food left. Pure, so tests can load it without a DOM.
+// An empty supply lasts 0 days; a stocked one with nothing consumed, Infinity.
+const RationMath = {
+  daysLeft({ people, water, foodCal, wPer, cPer }) {
+    const lasts = (supply, perDay) => supply === 0 ? 0 : supply / (people * perDay);
+    const waterDays = lasts(water, wPer), foodDays = lasts(foodCal, cPer);
+    return { waterDays, foodDays, days: Math.min(waterDays, foodDays), limit: waterDays <= foodDays ? 'water' : 'food' };
+  },
+};
+
 (window.EMBER_MODULES = window.EMBER_MODULES || []).push({
   id: 'log', label: 'Log', desc: 'Journal, supply inventory & ration planner',
   icon: '<svg viewBox="0 0 24 24"><path d="M4 4a2 2 0 0 1 2-2h9l5 5v13a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z"/><path d="M14 2v6h6M8 13h8M8 17h5"/></svg>',
@@ -81,8 +91,8 @@
         const wPer = EMBER.num(body.querySelector('#r-wper').value, 3) || 3;
         const cPer = EMBER.num(body.querySelector('#r-cper').value, 2000) || 2000;
         Store.set('log.ration', { people, water, foodCal: food, wPer, cPer });
-        const wDays = water / (people * wPer), cDays = food / (people * cPer);
-        const min = Math.min(wDays, cDays); const lim = wDays <= cDays ? 'water' : 'food';
+        const { waterDays: wDays, foodDays: cDays, days: min, limit: lim } =
+          RationMath.daysLeft({ people, water, foodCal: food, wPer, cPer });
         const cls = min >= 7 ? 'go' : min >= 3 ? 'warn' : 'danger';
         body.querySelector('#r-out').innerHTML = `
           <div class="card"><div class="eyebrow">Water lasts</div><div class="stat">${isFinite(wDays) ? wDays.toFixed(1) : '∞'}</div><div class="dim">days for ${people} at ${wPer} L/day</div></div>
